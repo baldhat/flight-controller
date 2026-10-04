@@ -6,21 +6,22 @@
 namespace py = pybind11;
 
 PYBIND11_MODULE(sitl_controller, m)
+
 {
     py::class_<State>(m, "State")
         .def(py::init<>())
-        .def_readwrite("x", &State::x)
-        .def_readwrite("y", &State::y)
-        .def_readwrite("z", &State::z);
+        .def_readwrite("omega_x", &State::omega_x)
+        .def_readwrite("omega_y", &State::omega_y)
+        .def_readwrite("omega_z", &State::omega_z);
 
     py::class_<Command>(m, "Command")
-        .def_readonly("motor1", &Command::motor1)
-        .def_readonly("motor2", &Command::motor2)
-        .def_readonly("motor3", &Command::motor3)
-        .def_readonly("motor4", &Command::motor4);
+        .def_readonly("motor1_pwm", &Command::motor1_pwm)
+        .def_readonly("motor2_pwm", &Command::motor2_pwm)
+        .def_readonly("motor3_pwm", &Command::motor3_pwm)
+        .def_readonly("motor4_pwm", &Command::motor4_pwm);
 
     py::class_<Controller>(m, "Controller")
-        .def(py::init<>())
+        .def(py::init<float, float, float, float, float, float>())
         .def("reset", &Controller::reset)
         .def("update", &Controller::update);
 }

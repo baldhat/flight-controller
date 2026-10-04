@@ -20,19 +20,23 @@ from pegasus.simulator.logic.backends import Backend
 # Auxiliary scipy and numpy modules
 import numpy as np
 import sys
+import time
 
 sys.path.append("/home/baldhat/dev/drone/controller/sitl/cmake-build-isaac")
 import sitl_controller
 
-def toAngular(command):
-    return command
+def map_range(x, in_min, in_max, out_min, out_max):
+    return (x - in_min) * (out_max - out_min) // (in_max - in_min) + out_min
+
+def pwmToAngular(command):
+    return map_range(command, 1000, 2000, 200, 3700)
 
 class Controller(Backend):
 
     def __init__(self):
         self.input_ref = [0.0, 0.0, 0.0, 0.0]
-        self.controller = sitl_controller.Controller()
-        pass
+        self.gyro = [0.0, 0.0, 0.0]
+        self.controller = sitl_controller.Controller(0.15, 0.20, 0.003, 0.2, 0.1, 0.00001)
 
 
     def start(self):
@@ -42,7 +46,9 @@ class Controller(Backend):
         pass
 
     def update_sensor(self, sensor_type: str, data):
-        pass
+        if 'angular_velocity' in data:
+            self.gyro = data['angular_velocity']
+            print(self.gyro)
 
     def update_state(self, state: State):
         pass
@@ -52,11 +58,12 @@ class Controller(Backend):
 
     def update(self, dt: float):
         state = sitl_controller.State()
-        state.x = 0
-        state.y = 0
-        state.z = 0
-        command = self.controller.update(state, 0.1)
-        self.input_ref = toAngular(np.array([command.motor1, command.motor2, command.motor3, command.motor4]))
+        state.omega_x = self.gyro[0]
+        state.omega_y = self.gyro[1]
+        state.omega_z = self.gyro[2]
+        command = self.controller.update(state, dt)
+        self.input_ref = pwmToAngular(np.array([command.motor1_pwm, command.motor2_pwm, command.motor3_pwm, command.motor4_pwm]))
+        print(self.input_ref)
 
     def reset(self):
         """
