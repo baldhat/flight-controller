@@ -22,6 +22,7 @@ pybind11_add_module(
         sitl_controller
         bindings.cpp
         ../src/Controller.cpp
+        ../src/Input.cpp
 )
 
 target_include_directories(

@@ -11,6 +11,8 @@ for the vehicle from scratch and use it to perform a simulation, without using P
 import carb
 from isaacsim import SimulationApp
 
+from sitl.input_handler import XboxController
+
 # Start Isaac Sim's simulation environment
 # Note: this simulation app must be instantiated right after the SimulationApp import, otherwise the simulator will crash
 # as this is the object that will load all the extensions and load the actual simulator.
@@ -69,7 +71,7 @@ class PegasusApp:
         # Create the vehicle 1
         # Try to spawn the selected robot in the world to the specified namespace
         config_multirotor1 = MultirotorConfig()
-        config_multirotor1.backends = [Controller()]
+        config_multirotor1.backends = [Controller(XboxController())]
 
         Multirotor(
             "/World/quadrotor1",

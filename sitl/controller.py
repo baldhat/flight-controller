@@ -22,22 +22,23 @@ import numpy as np
 import sys
 import time
 
+
 sys.path.append("/home/baldhat/dev/drone/controller/sitl/cmake-build-isaac")
 import sitl_controller
 
-def map_range(x, in_min, in_max, out_min, out_max):
-    return (x - in_min) * (out_max - out_min) // (in_max - in_min) + out_min
 
-def pwmToAngular(command):
-    return map_range(command, 1000, 2000, 200, 3700)
+from utils import pwmToAngular
+from input_handler import InputState, XboxController
 
 class Controller(Backend):
 
-    def __init__(self):
+    def __init__(self, input_source: XboxController = None):
         self.input_ref = [0.0, 0.0, 0.0, 0.0]
         self.gyro = [0.0, 0.0, 0.0]
-        self.controller = sitl_controller.Controller(0.15, 0.20, 0.003, 0.2, 0.1, 0.00001)
-
+        #self.controller = sitl_controller.Controller(0.15, 0.20, 0.003, 0.2, 0.1, 0.00001)
+        self.controller = sitl_controller.Controller(1500.0, 0, 0, 2000.0, 0, 0.0000)
+        self.input_source = input_source
+        self.setpoint = sitl_controller.Input(0, 1230, 0, 0)
 
     def start(self):
         pass
@@ -48,7 +49,6 @@ class Controller(Backend):
     def update_sensor(self, sensor_type: str, data):
         if 'angular_velocity' in data:
             self.gyro = data['angular_velocity']
-            print(self.gyro)
 
     def update_state(self, state: State):
         pass
@@ -57,13 +57,21 @@ class Controller(Backend):
         return self.input_ref
 
     def update(self, dt: float):
+        if self.input_source is not None:
+            inputState = self.input_source.read()
+            yaw = inputState.yaw
+            throttle = inputState.throttle
+            pitch = inputState.pitch
+            roll = inputState.roll
+            self.setpoint = sitl_controller.Input(0.0, float(throttle), 0.0, pitch)
+
         state = sitl_controller.State()
         state.omega_x = self.gyro[0]
         state.omega_y = self.gyro[1]
         state.omega_z = self.gyro[2]
-        command = self.controller.update(state, dt)
+        print(state.omega_x, state.omega_y, state.omega_z)
+        command = self.controller.update(state, self.setpoint, dt)
         self.input_ref = pwmToAngular(np.array([command.motor1_pwm, command.motor2_pwm, command.motor3_pwm, command.motor4_pwm]))
-        print(self.input_ref)
 
     def reset(self):
         """

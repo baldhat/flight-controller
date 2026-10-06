@@ -2,6 +2,7 @@
 #include <pybind11/pybind11.h>
 
 #include "../src/Controller.hpp"
+#include "../src/Input.hpp"
 
 namespace py = pybind11;
 
@@ -19,6 +20,13 @@ PYBIND11_MODULE(sitl_controller, m)
         .def_readonly("motor2_pwm", &Command::motor2_pwm)
         .def_readonly("motor3_pwm", &Command::motor3_pwm)
         .def_readonly("motor4_pwm", &Command::motor4_pwm);
+
+    py::class_<Input>(m, "Input")
+        .def(py::init<float, float, float, float>())
+        .def_readonly("yaw", &Input::yaw)
+        .def_readonly("throttle", &Input::throttle)
+        .def_readonly("pitch", &Input::pitch)
+        .def_readonly("roll", &Input::roll);
 
     py::class_<Controller>(m, "Controller")
         .def(py::init<float, float, float, float, float, float>())

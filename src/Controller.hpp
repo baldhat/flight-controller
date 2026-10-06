@@ -6,6 +6,7 @@
 #define CONTROLLER_CONTROLLER_H
 
 #include "cstdint"
+#include "Input.hpp"
 
 struct State
 {
@@ -29,6 +30,7 @@ public:
 
     Command update(
         const State& state,
+        const Input &input,
         float dt
     );
 
