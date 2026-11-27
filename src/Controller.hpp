@@ -24,6 +24,7 @@ struct Command {
 
 class Controller {
 public:
+    Controller() = delete;
     Controller(float rp_kp, float rp_ki, float rp_kd, float yaw_kp,  float yaw_ki, float yaw_kd);
 
     void reset();
