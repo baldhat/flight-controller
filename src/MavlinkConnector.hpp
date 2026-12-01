@@ -9,7 +9,11 @@ class MavlinkConnector {
 public:
     enum class Calibration { Gyroscope, LevelImu };
 
+#ifdef MAVLINK_UART_BAUD_RATE
+    static constexpr int baud_rate = MAVLINK_UART_BAUD_RATE;
+#else
     static constexpr int baud_rate = 921600;
+#endif
     static constexpr std::uint8_t system_id = 1;
     static constexpr std::uint8_t component_id = MAV_COMP_ID_AUTOPILOT1;
 

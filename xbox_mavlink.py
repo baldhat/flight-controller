@@ -14,7 +14,7 @@ TARGET_SYSTEM = 1
 TARGET_COMPONENT = 1
 SOURCE_SYSTEM = 255
 SOURCE_COMPONENT = 190
-BAUD_RATE = 921600
+DEFAULT_BAUD_RATE = 921600
 UPDATE_PERIOD = 1.0 / 50.0
 HEARTBEAT_TIMEOUT = 2.5
 COMMAND_TIMEOUT = 1.0
@@ -319,6 +319,8 @@ def fly(link, gamepad, max_throttle):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default="/dev/ttyS0", help="MAVLink UART device (default /dev/ttyS0)")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD_RATE,
+                        help=f"MAVLink UART baud rate (default {DEFAULT_BAUD_RATE})")
     parser.add_argument("--controller", type=int, help="SDL device index (default prefers a mapped Xbox gamepad)")
     parser.add_argument("--mapping", metavar="SDL_MAPPING", help="SDL mapping line in GUID,name,bindings format")
     parser.add_argument("--max-throttle", type=float, default=1.0, help="scale full trigger travel to this value")
@@ -327,6 +329,8 @@ def main():
     modes.add_argument("--list-controllers", action="store_true", help="list mapped and raw joysticks without opening UART")
     modes.add_argument("--inspect-controller", type=int, metavar="INDEX", help="show raw axes and buttons without opening UART")
     args = parser.parse_args()
+    if args.baud <= 0:
+        parser.error("--baud must be positive")
     if not 0 < args.max_throttle <= 1:
         parser.error("--max-throttle must be in (0, 1]")
 
@@ -366,7 +370,7 @@ def main():
                 inspect_controller(pygame, args.inspect_controller)
                 return 0
             gamepad = XboxController(pygame, sdl, args.controller)
-        with serial.Serial(args.port, BAUD_RATE, timeout=0, write_timeout=0.1, exclusive=True) as port:
+        with serial.Serial(args.port, args.baud, timeout=0, write_timeout=0.1, exclusive=True) as port:
             link = MavlinkConsole(port, common)
             if args.calibrate:
                 calibrate_once(link)
@@ -374,7 +378,7 @@ def main():
                 fly(link, gamepad, args.max_throttle)
     except KeyboardInterrupt:
         return 0
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
     finally:
