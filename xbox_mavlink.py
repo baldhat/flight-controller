@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Send Xbox attitude targets and preflight commands to the flight controller."""
+"""Send gamepad attitude targets and preflight commands to the flight controller."""
 
 import argparse
 from dataclasses import dataclass
@@ -55,18 +55,22 @@ class XboxController:
     def __init__(self, pygame, sdl, index):
         self.pygame = pygame
         devices = {
-            i: sdl.name_forindex(i) or "Unnamed controller"
+            i: pygame.joystick.Joystick(i).get_name() or "Unnamed controller"
             for i in range(sdl.get_count())
             if sdl.is_controller(i)
         }
         if index is None:
             index = next(
                 (i for i, name in devices.items() if "xbox" in name.lower().replace("-", "")),
-                None,
+                next(iter(devices), None),
             )
         if index not in devices:
-            device_list = ", ".join(f"{i}={name}" for i, name in devices.items())
-            raise RuntimeError(f"No Xbox controller selected. SDL devices {device_list or '(none)'}")
+            if index is not None and 0 <= index < sdl.get_count():
+                raise RuntimeError(
+                    f"Controller {index} has no SDL mapping. "
+                    f"Use --inspect-controller {index} to identify its controls, then pass --mapping."
+                )
+            raise RuntimeError("No matching SDL gamepad. Run with --list-controllers to see available devices.")
         self.device = sdl.Controller(index)
         print(f"Using {devices[index]} (controller {index})", flush=True)
 
@@ -74,7 +78,7 @@ class XboxController:
         pygame = self.pygame
         pygame.event.get()
         if not self.device.attached():
-            raise RuntimeError("Xbox controller disconnected")
+            raise RuntimeError("Gamepad disconnected")
         return Controls(
             roll=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_RIGHTX), 0.08),
             pitch=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_RIGHTY), 0.08),
@@ -84,6 +88,47 @@ class XboxController:
             disarm=self.device.get_button(pygame.CONTROLLER_BUTTON_B),
             calibrate=self.device.get_button(pygame.CONTROLLER_BUTTON_Y),
         )
+
+
+def list_controllers(pygame, sdl):
+    count = pygame.joystick.get_count()
+    if count == 0:
+        print("SDL sees no joysticks. Check USB pairing and access to /dev/input/event*.")
+    for index in range(count):
+        try:
+            device = pygame.joystick.Joystick(index)
+        except pygame.error as error:
+            print(f"{index}  Unable to open joystick ({error})")
+            continue
+        mapping = "mapped gamepad" if sdl.is_controller(index) else "raw joystick"
+        print(f"{index}  {device.get_name()} ({mapping})  GUID {device.get_guid()}  "
+              f"{device.get_numaxes()} axes, {device.get_numbuttons()} buttons")
+
+
+def inspect_controller(pygame, index):
+    if not 0 <= index < pygame.joystick.get_count():
+        raise RuntimeError(f"Controller {index} is unavailable. Run with --list-controllers.")
+
+    device = pygame.joystick.Joystick(index)
+    instance_id = device.get_instance_id()
+    axis_count = device.get_numaxes()
+    button_count = device.get_numbuttons()
+    print(f"{device.get_name()} (GUID {device.get_guid()})", flush=True)
+    print("Move one control at a time. Press Ctrl+C to exit.", flush=True)
+    previous_axes = None
+    previous_buttons = None
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.JOYDEVICEREMOVED and event.instance_id == instance_id:
+                raise RuntimeError("Gamepad disconnected")
+        axes = tuple(device.get_axis(i) for i in range(axis_count))
+        buttons = tuple(f"b{i}" for i in range(button_count) if device.get_button(i))
+        if (previous_axes is None or buttons != previous_buttons
+                or any(abs(value - last) >= 0.05 for value, last in zip(axes, previous_axes))):
+            axis_text = " ".join(f"a{i}={value:+.2f}" for i, value in enumerate(axes))
+            print(f"Axes {axis_text or '(none)'}  |  Pressed {' '.join(buttons) or '(none)'}", flush=True)
+            previous_axes, previous_buttons = axes, buttons
+        time.sleep(0.05)
 
 
 class MavlinkConsole:
@@ -274,20 +319,28 @@ def fly(link, gamepad, max_throttle):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default="/dev/ttyS0", help="MAVLink UART device (default /dev/ttyS0)")
-    parser.add_argument("--controller", type=int, help="SDL device index (default first mapped Xbox controller)")
+    parser.add_argument("--controller", type=int, help="SDL device index (default prefers a mapped Xbox gamepad)")
+    parser.add_argument("--mapping", metavar="SDL_MAPPING", help="SDL mapping line in GUID,name,bindings format")
     parser.add_argument("--max-throttle", type=float, default=1.0, help="scale full trigger travel to this value")
-    parser.add_argument("--calibrate", action="store_true", help="calibrate IMU and exit without opening a gamepad")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--calibrate", action="store_true", help="calibrate IMU and exit without opening a gamepad")
+    modes.add_argument("--list-controllers", action="store_true", help="list mapped and raw joysticks without opening UART")
+    modes.add_argument("--inspect-controller", type=int, metavar="INDEX", help="show raw axes and buttons without opening UART")
     args = parser.parse_args()
     if not 0 < args.max_throttle <= 1:
         parser.error("--max-throttle must be in (0, 1]")
 
+    input_only = args.list_controllers or args.inspect_controller is not None
     try:
-        import serial
-        from pymavlink.dialects.v20 import common
+        if not input_only:
+            import serial
+            from pymavlink.dialects.v20 import common
         if not args.calibrate:
             os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
             os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
             os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+            if args.mapping:
+                os.environ["SDL_GAMECONTROLLERCONFIG"] = args.mapping
             import pygame
             from pygame._sdl2 import controller as sdl
     except ImportError as error:
@@ -304,7 +357,14 @@ def main():
     try:
         if not args.calibrate:
             pygame.display.init()
+            pygame.joystick.init()
             sdl.init()
+            if args.list_controllers:
+                list_controllers(pygame, sdl)
+                return 0
+            if args.inspect_controller is not None:
+                inspect_controller(pygame, args.inspect_controller)
+                return 0
             gamepad = XboxController(pygame, sdl, args.controller)
         with serial.Serial(args.port, BAUD_RATE, timeout=0, write_timeout=0.1, exclusive=True) as port:
             link = MavlinkConsole(port, common)
@@ -319,6 +379,7 @@ def main():
         return 1
     finally:
         if not args.calibrate:
+            sdl.quit()
             pygame.quit()
     return 0
 
