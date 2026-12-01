@@ -219,9 +219,9 @@ void IMUHandler::setAxisMapping() {
     // Default mapping, x=x, y=y, z=z
     axisMapping = helpers::setBits(axisMapping, 0b000, 0, 3);
     // Default x
-    axisMapping = helpers::setBits(axisMapping, 0b0, 3, 1);
+    axisMapping = helpers::setBits(axisMapping, 0b1, 3, 1);
     // Inverted y
-    axisMapping = helpers::setBits(axisMapping, 0b1, 4, 1);
+    axisMapping = helpers::setBits(axisMapping, 0b0, 4, 1);
     // Inverted z
     axisMapping = helpers::setBits(axisMapping, 0b1, 5, 1);
     writeExtendedRegister(axis_mapping_reg, {axisMapping});
