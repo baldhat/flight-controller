@@ -291,7 +291,11 @@ def main():
             import pygame
             from pygame._sdl2 import controller as sdl
     except ImportError as error:
-        parser.exit(1, f"{error}. Install dependencies with python3 -m pip install pygame pymavlink pyserial\n")
+        parser.exit(
+            1,
+            f"{error}. From the repository directory, run "
+            "python3 -m pip install --only-binary=:all: -r requirements-xbox.txt\n",
+        )
 
     def stop(_signum, _frame):
         raise KeyboardInterrupt
