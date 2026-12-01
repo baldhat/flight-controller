@@ -39,6 +39,16 @@ def axis(raw, deadzone):
     return math.copysign(max(0.0, value - deadzone) / (1.0 - deadzone), raw)
 
 
+def trigger_axis(pygame, trigger):
+    if trigger == "left":
+        return pygame.CONTROLLER_AXIS_TRIGGERLEFT
+    return pygame.CONTROLLER_AXIS_TRIGGERRIGHT
+
+
+def throttle_from_trigger(raw):
+    return max(0.0, axis(raw, 0.03))
+
+
 def attitude_quaternion(roll, pitch, yaw):
     cr, sr = math.cos(roll / 2), math.sin(roll / 2)
     cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
@@ -52,8 +62,9 @@ def attitude_quaternion(roll, pitch, yaw):
 
 
 class XboxController:
-    def __init__(self, pygame, sdl, index):
+    def __init__(self, pygame, sdl, index, throttle_trigger="left"):
         self.pygame = pygame
+        self.throttle_axis = trigger_axis(pygame, throttle_trigger)
         devices = {
             i: pygame.joystick.Joystick(i).get_name() or "Unnamed controller"
             for i in range(sdl.get_count())
@@ -72,7 +83,8 @@ class XboxController:
                 )
             raise RuntimeError("No matching SDL gamepad. Run with --list-controllers to see available devices.")
         self.device = sdl.Controller(index)
-        print(f"Using {devices[index]} (controller {index})", flush=True)
+        print(f"Using {devices[index]} (controller {index}) with the {throttle_trigger} trigger for throttle",
+              flush=True)
 
     def read(self):
         pygame = self.pygame
@@ -83,7 +95,7 @@ class XboxController:
             roll=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_RIGHTX), 0.08),
             pitch=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_RIGHTY), 0.08),
             yaw=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_LEFTX), 0.08),
-            throttle=max(0.0, axis(self.device.get_axis(pygame.CONTROLLER_AXIS_TRIGGERRIGHT), 0.03)),
+            throttle=throttle_from_trigger(self.device.get_axis(self.throttle_axis)),
             arm=self.device.get_button(pygame.CONTROLLER_BUTTON_A),
             disarm=self.device.get_button(pygame.CONTROLLER_BUTTON_B),
             calibrate=self.device.get_button(pygame.CONTROLLER_BUTTON_Y),
@@ -105,11 +117,13 @@ def list_controllers(pygame, sdl):
               f"{device.get_numaxes()} axes, {device.get_numbuttons()} buttons")
 
 
-def inspect_controller(pygame, index):
+def inspect_controller(pygame, sdl, index, throttle_trigger, max_throttle):
     if not 0 <= index < pygame.joystick.get_count():
         raise RuntimeError(f"Controller {index} is unavailable. Run with --list-controllers.")
 
     device = pygame.joystick.Joystick(index)
+    mapped = sdl.Controller(index) if sdl.is_controller(index) else None
+    throttle_axis = trigger_axis(pygame, throttle_trigger)
     instance_id = device.get_instance_id()
     axis_count = device.get_numaxes()
     button_count = device.get_numbuttons()
@@ -117,17 +131,27 @@ def inspect_controller(pygame, index):
     print("Move one control at a time. Press Ctrl+C to exit.", flush=True)
     previous_axes = None
     previous_buttons = None
+    previous_throttle = None
     while True:
         for event in pygame.event.get():
             if event.type == pygame.JOYDEVICEREMOVED and event.instance_id == instance_id:
                 raise RuntimeError("Gamepad disconnected")
         axes = tuple(device.get_axis(i) for i in range(axis_count))
         buttons = tuple(f"b{i}" for i in range(button_count) if device.get_button(i))
-        if (previous_axes is None or buttons != previous_buttons
+        raw_trigger = mapped.get_axis(throttle_axis) if mapped is not None else None
+        throttle = (
+            round(throttle_from_trigger(raw_trigger) * max_throttle, 3)
+            if raw_trigger is not None else None
+        )
+        if (previous_axes is None or buttons != previous_buttons or throttle != previous_throttle
                 or any(abs(value - last) >= 0.05 for value, last in zip(axes, previous_axes))):
             axis_text = " ".join(f"a{i}={value:+.2f}" for i, value in enumerate(axes))
-            print(f"Axes {axis_text or '(none)'}  |  Pressed {' '.join(buttons) or '(none)'}", flush=True)
+            line = f"Axes {axis_text or '(none)'}  |  Pressed {' '.join(buttons) or '(none)'}"
+            if throttle is not None:
+                line += f"  |  {throttle_trigger.title()} trigger {raw_trigger}  |  Throttle if armed {throttle:.1%}"
+            print(line, flush=True)
             previous_axes, previous_buttons = axes, buttons
+            previous_throttle = throttle
         time.sleep(0.05)
 
 
@@ -323,11 +347,14 @@ def main():
                         help=f"MAVLink UART baud rate (default {DEFAULT_BAUD_RATE})")
     parser.add_argument("--controller", type=int, help="SDL device index (default prefers a mapped Xbox gamepad)")
     parser.add_argument("--mapping", metavar="SDL_MAPPING", help="SDL mapping line in GUID,name,bindings format")
+    parser.add_argument("--throttle-trigger", choices=("left", "right"), default="left",
+                        help="trigger used for throttle (default left)")
     parser.add_argument("--max-throttle", type=float, default=1.0, help="scale full trigger travel to this value")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--calibrate", action="store_true", help="calibrate IMU and exit without opening a gamepad")
     modes.add_argument("--list-controllers", action="store_true", help="list mapped and raw joysticks without opening UART")
-    modes.add_argument("--inspect-controller", type=int, metavar="INDEX", help="show raw axes and buttons without opening UART")
+    modes.add_argument("--inspect-controller", type=int, metavar="INDEX",
+                       help="show raw controls and mapped throttle without opening UART")
     args = parser.parse_args()
     if args.baud <= 0:
         parser.error("--baud must be positive")
@@ -367,9 +394,9 @@ def main():
                 list_controllers(pygame, sdl)
                 return 0
             if args.inspect_controller is not None:
-                inspect_controller(pygame, args.inspect_controller)
+                inspect_controller(pygame, sdl, args.inspect_controller, args.throttle_trigger, args.max_throttle)
                 return 0
-            gamepad = XboxController(pygame, sdl, args.controller)
+            gamepad = XboxController(pygame, sdl, args.controller, args.throttle_trigger)
         with serial.Serial(args.port, args.baud, timeout=0, write_timeout=0.1, exclusive=True) as port:
             link = MavlinkConsole(port, common)
             if args.calibrate:
