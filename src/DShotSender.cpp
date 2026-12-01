@@ -14,6 +14,7 @@ constexpr uint16_t min_throttle = 48;
 constexpr uint16_t max_throttle = 2047;
 constexpr uint8_t frame_bit_count = 16;
 constexpr uint32_t frame_interval_us = 1000;
+constexpr int64_t throttle_timeout_us = 50'000;
 constexpr uint32_t minimum_idle_us = 50;
 constexpr uint32_t samples_per_bit = 8;
 constexpr uint32_t sample_rate_hz = 300000 * samples_per_bit;
@@ -79,8 +80,10 @@ void DShotSender::set_throttles(const Throttles& throttles)
     for (size_t lane = 0; lane < motor_count; ++lane)
         frames[lane] = make_dshot_frame(throttles[lane]);
 
+    const int64_t now_us = esp_timer_get_time();
     portENTER_CRITICAL(&frames_lock_);
     frames_ = frames;
+    last_update_us_ = now_us;
     portEXIT_CRITICAL(&frames_lock_);
 }
 
@@ -100,8 +103,12 @@ void DShotSender::send_frames()
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         portENTER_CRITICAL(&frames_lock_);
-        const DShotFrames frames = frames_;
+        DShotFrames frames = frames_;
+        const int64_t last_update_us = last_update_us_;
         portEXIT_CRITICAL(&frames_lock_);
+
+        if (esp_timer_get_time() - last_update_us >= throttle_timeout_us)
+            frames.fill(0);
 
         encode_dshot_waveform(waveform, frames);
         ESP_ERROR_CHECK(parlio_tx_unit_transmit(tx_unit_, waveform, sizeof(waveform) * 8, &config));

@@ -15,6 +15,7 @@ public:
     static DShotSender& start();
 
     // Values in [0, 1] follow GPIO order 2, 3, 18, 19. Zero or an invalid value stops its motor.
+    // Refresh active throttles within 50 ms to keep them running.
     void set_throttles(const Throttles& throttles);
 
 private:
@@ -29,4 +30,5 @@ private:
     parlio_tx_unit_handle_t tx_unit_ = nullptr;
     portMUX_TYPE frames_lock_ = portMUX_INITIALIZER_UNLOCKED;
     std::array<uint16_t, motor_count> frames_{};
+    int64_t last_update_us_ = 0;
 };

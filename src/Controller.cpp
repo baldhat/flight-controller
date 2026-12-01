@@ -1,86 +1,95 @@
-//
-// Created by baldhat on 10/4/26.
-//
-
 #include "Controller.hpp"
+
 #include <algorithm>
-#include <iostream>
+#include <cmath>
 
+namespace {
+constexpr double minimum_pwm = Controller::minimum_pwm;
+constexpr double maximum_pwm = Controller::maximum_pwm;
+constexpr double integral_limit = 250.0; // PWM units per axis.
+constexpr double anti_windup_gain = 10.0; // 1/s.
 
-Controller::Controller(float rp_kp, float rp_ki, float rp_kd, float yaw_kp,  float yaw_ki, float yaw_kd) :
-    rp_kp_(rp_kp), rp_ki_(rp_ki), rp_kd_(rp_kd), yaw_kp_(yaw_kp), yaw_ki_(yaw_ki), yaw_kd_(yaw_kd){}
-
-void Controller::reset() {
-    pitch_integral_ = 0;
-    roll_integral_ = 0;
-    yaw_integral_ = 0;
+std::int32_t to_pwm(double output) {
+    return static_cast<std::int32_t>(std::lround(std::clamp(output, minimum_pwm, maximum_pwm)));
+}
 }
 
-/**
- *
- * @param state angular velocities in FRD
- * @param input throttle and angular velocity setpoints
- * @param dt    elapsed time since the last update
- * @return
- *
- * Motor layout:
- *  2       0
- *      x
- *  1       3
- *
- *  2 and 3 cw
- *  0 and 1 ccw
- */
-Command Controller::update(const State &state,
-                           const Input &input,
-                           float dt) {
-    float pitch = state.omega_y;
-    float roll = state.omega_x;
-    float yaw = state.omega_z;
-    std::int16_t motor0, motor1, motor2, motor3;
+Controller::Controller(float rp_kp, float rp_ki, float rp_kd, float yaw_kp, float yaw_ki, float yaw_kd)
+    : axes_{Axis{rp_kp, rp_ki, rp_kd}, Axis{rp_kp, rp_ki, rp_kd}, Axis{yaw_kp, yaw_ki, yaw_kd}} {}
 
-    std::int16_t throttle_command = static_cast<std::int16_t>(input.throttle);
-    float roll_setpoint = input.roll;
-    float pitch_setpoint = input.pitch;
-    float yaw_setpoint = input.yaw;
+void Controller::reset() {
+    for (auto& axis : axes_) {
+        axis.integral = 0.0;
+    }
+    invalidateDerivative();
+}
 
-    float pitch_error = pitch - pitch_setpoint;
-    float roll_error = roll - roll_setpoint;
-    float yaw_error = yaw - yaw_setpoint;
+void Controller::invalidateDerivative() {
+    have_previous_rates_ = false;
+}
 
+Command Controller::update(const State& state, const Input& input, float dt) {
+    return tryUpdate(state, input, dt).value_or(
+        Command{minimum_pwm, minimum_pwm, minimum_pwm, minimum_pwm});
+}
 
+std::optional<Command> Controller::tryUpdate(const State& state, const Input& input, float dt) {
+    if (!(dt > 0.0f && dt <= max_dt_seconds) || !std::isfinite(input.throttle)) {
+        invalidateDerivative();
+        return std::nullopt;
+    }
 
-    if (!((pitch_integral_ > 500 && pitch_error > 0) || (pitch_integral_ < -500 && pitch_error < 0)))
-        pitch_integral_ += pitch_error * dt;
-    if (!((roll_integral_ > 500 && roll_error > 0) || (roll_integral_ < -500 && roll_error < 0)))
-        roll_integral_ += roll_error * dt;
-    if (!((yaw_integral_ > 500 && yaw_error > 0) || (yaw_integral_ < -500 && yaw_error < 0)))
-        yaw_integral_ += yaw_error * dt;
-    float pitch_derivative = (pitch - previous_pitch_) / dt;
-    float roll_derivative = (roll - previous_roll_) / dt;
-    float yaw_derivative = (yaw - previous_yaw_) / dt;
-    float pitch_command = - (pitch_error * rp_kp_ + pitch_integral_ * rp_ki_ + pitch_derivative * rp_kd_);
-    float roll_command = - (roll_error * rp_kp_ + roll_integral_ * rp_ki_ + roll_derivative * rp_kd_);
-    float yaw_command = - (yaw_error * yaw_kp_ + yaw_integral_ * yaw_ki_ + yaw_derivative * yaw_kd_);
-    previous_pitch_ = pitch;
-    previous_roll_ = roll;
-    previous_yaw_ = yaw;
+    const std::array<double, 3> rates{state.omega_x, state.omega_y, state.omega_z};
+    const std::array<double, 3> setpoints{input.roll, input.pitch, input.yaw};
+    std::array<double, 3> errors{};
+    std::array<double, 3> requested{};
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+        const auto& axis = axes_[i];
+        errors[i] = setpoints[i] - rates[i];
+        const double derivative = have_previous_rates_ ? (rates[i] - axis.previous_rate) / dt : 0.0;
+        requested[i] = axis.kp * errors[i] + axis.integral - axis.kd * derivative;
+        if (!std::isfinite(requested[i]) || !std::isfinite(axis.ki)) {
+            invalidateDerivative();
+            return std::nullopt;
+        }
+    }
 
-    std::cout << "ERRORS: pitch(" << pitch_error << "), roll(" << roll_error << "), yaw(" << yaw_error << ")" << std::endl;
-    std::cout << "VALUE: pitch(" << pitch << "), roll(" << roll << "), yaw(" << yaw << ")" << std::endl;
-    std::cout << "SETPOINT: pitch(" << pitch_setpoint << "), roll(" << roll_setpoint << "), yaw(" << yaw_setpoint << ")" << std::endl;
+    const auto [roll, pitch, yaw] = requested;
+    // Top view, nose up on the page. Motors 2 and 3 spin CW, 0 and 1 CCW.
+    //   2     0
+    //      x
+    //   1     3
+    const std::array<double, 4> offsets{
+         pitch - roll + yaw,
+        -pitch + roll + yaw,
+         pitch + roll - yaw,
+        -pitch - roll - yaw,
+    };
+    const auto [low, high] = std::minmax_element(offsets.begin(), offsets.end());
+    const double span = *high - *low;
+    const double available = maximum_pwm - minimum_pwm;
+    // If the offsets already consume the whole range, anchor the lowest motor at minimum.
+    const double scale = span >= available ? available / span : 1.0;
+    const double collective = span >= available
+        ? minimum_pwm - scale * *low
+        : std::clamp(static_cast<double>(input.throttle), minimum_pwm - *low, maximum_pwm - *high);
 
-    motor0 = static_cast<std::int16_t>( pitch_command - roll_command + yaw_command) + throttle_command;
-    motor1 =  static_cast<std::int16_t>(-pitch_command + roll_command + yaw_command) + throttle_command;
-    motor2 = static_cast<std::int16_t>(pitch_command + roll_command - yaw_command) + throttle_command;
-    motor3 = static_cast<std::int16_t>( -pitch_command - roll_command - yaw_command) + throttle_command;
+    for (std::size_t i = 0; i < axes_.size(); ++i) {
+        auto& axis = axes_[i];
+        if (axis.ki != 0.0) {
+            const double shortfall = (scale - 1.0) * requested[i];
+            const double change = dt * (axis.ki * errors[i] + anti_windup_gain * shortfall);
+            axis.integral = std::clamp(axis.integral + change, -integral_limit, integral_limit);
+        }
+        axis.previous_rate = rates[i];
+    }
+    have_previous_rates_ = true;
 
-
-    std::cout << "COMMANDS: 0(" << motor0 << "), 1(" << motor1 << "), 2(" << motor2 << "), 3(" << motor3 << ")" << std::endl;
-
-    motor0 = std::clamp(motor0, static_cast<std::int16_t>(1000), static_cast<std::int16_t>(2000));
-    motor1 = std::clamp(motor1, static_cast<std::int16_t>(1000), static_cast<std::int16_t>(2000));
-    motor2 = std::clamp(motor2, static_cast<std::int16_t>(1000), static_cast<std::int16_t>(2000));
-    motor3 = std::clamp(motor3, static_cast<std::int16_t>(1000), static_cast<std::int16_t>(2000));
-    return Command{motor0, motor1, motor2, motor3};
+    // Offset order 0-3 maps to Command fields motor1_pwm through motor4_pwm.
+    return Command{
+        to_pwm(collective + scale * offsets[0]),
+        to_pwm(collective + scale * offsets[1]),
+        to_pwm(collective + scale * offsets[2]),
+        to_pwm(collective + scale * offsets[3]),
+    };
 }

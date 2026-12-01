@@ -1,97 +1,115 @@
-#include <esp_timer.h>
-
+#include "AttitudeController.hpp"
+#include "Controller.hpp"
 #include "DShotSender.hpp"
 #include "IMUHandler.h"
-#include <cmath>
-#include <algorithm>
+#include "MavlinkConnector.hpp"
 
-
+#include "esp_timer.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 
 namespace {
-    constexpr uint32_t arming_interval_ms = 5000;
-    constexpr uint32_t test_interval_ms = 3000;
-    constexpr double test_throttle = 0.101;
+constexpr std::int64_t esc_startup_us = 5'000'000;
+constexpr std::int64_t imu_timeout_us = 50'000;
+constexpr std::uint64_t control_period_us = 2'000;
+
+void notify_control_loop(void* task) {
+    xTaskNotifyGive(static_cast<TaskHandle_t>(task));
 }
 
-extern "C" void app_main()
-{
-    vTaskDelay(pdMS_TO_TICKS(test_interval_ms));
+double dshot_throttle(std::int32_t pwm) {
+    return static_cast<double>(pwm - Controller::minimum_pwm)
+        / (Controller::maximum_pwm - Controller::minimum_pwm);
+}
+}
 
+extern "C" void app_main() {
+    auto& sender = DShotSender::start();
+    const auto arm_after_us = esp_timer_get_time() + esc_startup_us;
     IMUHandler imu(GPIO_NUM_6, GPIO_NUM_7, GPIO_NUM_14, GPIO_NUM_20);
-    // Initial orientation: no rotation
-    float qw = 1.0f;
-    float qx = 0.0f;
-    float qy = 0.0f;
-    float qz = 0.0f;
+#ifdef CONFIG_ESP_CONSOLE_UART
+    MavlinkConnector mavlink(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
+#else
+    MavlinkConnector mavlink(UART_NUM_0);
+#endif
 
-    constexpr float radToDeg = 180.0f / 3.14159265358979323846f;
+    AttitudeEstimator estimator;
+    const AttitudeController attitude_controller(4.0f, 2.0f, 3.0f, 2.0f);
+    // Initial gains in PWM units, to be tuned on the airframe.
+    Controller rate_controller(40.0f, 25.0f, 0.3f, 30.0f, 15.0f, 0.0f);
 
-    int64_t lastPrint = esp_timer_get_time();
+    const esp_timer_create_args_t timer_config{
+        .callback = notify_control_loop,
+        .arg = xTaskGetCurrentTaskHandle(),
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "flight_control",
+        .skip_unhandled_events = true,
+    };
+    esp_timer_handle_t control_timer = nullptr;
+    ESP_ERROR_CHECK(esp_timer_create(&timer_config, &control_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(control_timer, control_period_us));
 
+    std::int64_t last_imu_us = 0;
+    std::uint32_t arm_count = 0;
     while (true) {
-        const IMUState state = imu.read();
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        const IMUState sample = imu.read();
+        const auto now_us = esp_timer_get_time();
 
-        // Duration covered by the FIFO samples, in seconds
-        const float dt = static_cast<float>(state.micros) * 1e-6f;
-
-        if (dt > 0.0f) {
-            // Angular velocities in rad/s
-            const float wx = state.omega_x_f;
-            const float wy = state.omega_y_r;
-            const float wz = state.omega_z_d;
-
-            // Integrate quaternion using angular velocity
-            const float halfDt = 0.5f * dt;
-
-            const float dw = (-qx * wx - qy * wy - qz * wz) * halfDt;
-            const float dx = ( qw * wx + qy * wz - qz * wy) * halfDt;
-            const float dy = ( qw * wy - qx * wz + qz * wx) * halfDt;
-            const float dz = ( qw * wz + qx * wy - qy * wx) * halfDt;
-
-            qw += dw;
-            qx += dx;
-            qy += dy;
-            qz += dz;
-
-            // Normalize quaternion
-            const float norm = std::sqrt(
-                qw * qw + qx * qx + qy * qy + qz * qz
-            );
-
-            qw /= norm;
-            qx /= norm;
-            qy /= norm;
-            qz /= norm;
+        if (estimator.attitude() && now_us - last_imu_us >= imu_timeout_us) {
+            estimator.reset();
+            mavlink.disarm();
+            rate_controller.reset();
+            sender.set_throttles({});
         }
 
-        const int64_t now = esp_timer_get_time();
-
-        if (now - lastPrint >= 300'000) {
-            lastPrint = now;
-
-            // Quaternion to Euler angles
-            const float roll = std::atan2(
-                2.0f * (qw * qx + qy * qz),
-                1.0f - 2.0f * (qx * qx + qy * qy)
-            );
-
-            const float pitch = std::asin(std::clamp(
-                2.0f * (qw * qy - qz * qx),
-                -1.0f, 1.0f
-            ));
-
-            const float yaw = std::atan2(
-                2.0f * (qw * qz + qx * qy),
-                1.0f - 2.0f * (qy * qy + qz * qz)
-            );
-
-            printf("Roll: %7.2f° | Pitch: %7.2f° | Yaw: %7.2f°\n",
-                   roll * radToDeg,
-                   pitch * radToDeg,
-                   yaw * radToDeg);
+        const float dt = static_cast<float>(sample.micros) * 1e-6f;
+        const State rates{sample.omega_x_f, sample.omega_y_r, sample.omega_z_d};
+        const bool fresh_imu = sample.micros > 0
+            && estimator.update(rates, sample.acc_x_f, sample.acc_y_r, sample.acc_z_d, dt);
+        if (fresh_imu) {
+            last_imu_us = now_us;
         }
 
-        vTaskDelay(1);
+        mavlink.poll(now_us, estimator.attitude().has_value() && now_us >= arm_after_us);
+        if (const auto calibration = mavlink.pendingCalibration()) {
+            sender.set_throttles({});
+            estimator.reset();
+            rate_controller.reset();
+            const bool success = imu.calibrate(*calibration == MavlinkConnector::Calibration::LevelImu);
+            mavlink.finishCalibration(success, esp_timer_get_time());
+            continue;
+        }
+
+        if (arm_count != mavlink.armCount()) {
+            arm_count = mavlink.armCount();
+            rate_controller.reset();
+        }
+
+        const auto* setpoint = mavlink.activeSetpoint();
+        if (!setpoint || setpoint->thrust == 0.0f) {
+            rate_controller.reset();
+            sender.set_throttles({});
+            continue;
+        }
+        if (!fresh_imu) {
+            continue;
+        }
+
+        const Input input = attitude_controller.update(*estimator.attitude(), *setpoint);
+        const auto command = rate_controller.tryUpdate(rates, input, dt);
+        if (!command) {
+            mavlink.disarm();
+            rate_controller.reset();
+            sender.set_throttles({});
+            continue;
+        }
+
+        sender.set_throttles({
+            dshot_throttle(command->motor1_pwm),
+            dshot_throttle(command->motor2_pwm),
+            dshot_throttle(command->motor3_pwm),
+            dshot_throttle(command->motor4_pwm),
+        });
     }
 }

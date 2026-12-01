@@ -4,6 +4,7 @@
 
 #include "IMUHandler.h"
 
+#include <algorithm>
 #include <esp_timer.h>
 
 #include "helpers.h"
@@ -23,8 +24,9 @@ IMUHandler::IMUHandler(gpio_num_t sclkPin, gpio_num_t mosiPin,
     configureModes();
     readErrors();
     vTaskDelay(pdMS_TO_TICKS(100)); // sensor stabilization
-    flushFifo();
-    calibrate();
+    if (!calibrate()) {
+        printf("[IMUHandler]: Calibration failed, no samples\n");
+    }
     // fifo interrupt setup
 }
 
@@ -285,9 +287,10 @@ void IMUHandler::flushFifo() {
     writeRegister(fifo_ctrl_reg, fifoCtrl);
 }
 
-void IMUHandler::calibrate() {
-    constexpr int64_t calibrationDurationUs = 1'000'000;
+bool IMUHandler::calibrate(bool level_imu) {
+    constexpr int64_t calibrationDurationUs = 2'000'000;
 
+    flushFifo();
     int64_t accSumX = 0, accSumY = 0, accSumZ = 0;
     int64_t gyrSumX = 0, gyrSumY = 0, gyrSumZ = 0;
     size_t sampleCount = 0;
@@ -309,12 +312,12 @@ void IMUHandler::calibrate() {
             ++sampleCount;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(5)));
     }
+    flushFifo();
 
     if (sampleCount == 0) {
-        printf("[IMUHandler]: Calibration failed: no samples\n");
-        return;
+        return false;
     }
 
     const float invN = 1.0f / sampleCount;
@@ -324,15 +327,13 @@ void IMUHandler::calibrate() {
     gyroBiasY = gyrSumY * invN;
     gyroBiasZ = gyrSumZ * invN;
 
-    // Accelerometer biases (level drone, Z pointing down)
-    accBiasX = accSumX * invN;
-    accBiasY = accSumY * invN;
-    accBiasZ = accSumZ * invN + lsb_per_g;
-
-    printf("[IMUHandler]: Calibration completed using %zu samples\n",
-           sampleCount);
-    printf("IMUHandler]: accBiasX/Y/Z: %f/%f/%f\n", accBiasX, accBiasY, accBiasZ);
-    printf("IMUHandler]: gyroBiasX/Y/Z: %f/%f/%f\n", gyroBiasX, gyroBiasY, gyroBiasZ);
+    if (level_imu) {
+        // The vehicle is stationary and level, with body Z down.
+        accBiasX = accSumX * invN;
+        accBiasY = accSumY * invN;
+        accBiasZ = accSumZ * invN + lsb_per_g;
+    }
+    return true;
 }
 
 std::vector<FIFOFrame> IMUHandler::readFrames() {

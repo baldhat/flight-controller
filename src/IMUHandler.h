@@ -47,6 +47,7 @@ public:
     ~IMUHandler();
 
     IMUState read();
+    bool calibrate(bool level_imu = true);
 
 private:
     spi_device_handle_t dev_handle{};
@@ -113,7 +114,6 @@ private:
     void setAxisMapping();
     void configureModes();
     void flushFifo();
-    void calibrate();
 
     std::vector<FIFOFrame> readFrames();
 };

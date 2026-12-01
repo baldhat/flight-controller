@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Send Xbox attitude targets and preflight commands to the flight controller."""
+
+import argparse
+from dataclasses import dataclass
+import math
+import os
+import signal
+import sys
+import time
+
+
+TARGET_SYSTEM = 1
+TARGET_COMPONENT = 1
+SOURCE_SYSTEM = 255
+SOURCE_COMPONENT = 190
+BAUD_RATE = 921600
+UPDATE_PERIOD = 1.0 / 50.0
+HEARTBEAT_TIMEOUT = 2.5
+COMMAND_TIMEOUT = 1.0
+CALIBRATION_TIMEOUT = 8.0
+MAX_TILT = math.radians(25)
+MAX_YAW_RATE = math.radians(90)
+
+
+@dataclass(frozen=True)
+class Controls:
+    roll: float = 0.0
+    pitch: float = 0.0
+    yaw: float = 0.0
+    throttle: float = 0.0
+    arm: bool = False
+    disarm: bool = False
+    calibrate: bool = False
+
+
+def axis(raw, deadzone):
+    value = min(abs(raw) / 32767, 1.0)
+    return math.copysign(max(0.0, value - deadzone) / (1.0 - deadzone), raw)
+
+
+def attitude_quaternion(roll, pitch, yaw):
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    return (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
+
+
+class XboxController:
+    def __init__(self, pygame, sdl, index):
+        self.pygame = pygame
+        devices = {
+            i: sdl.name_forindex(i) or "Unnamed controller"
+            for i in range(sdl.get_count())
+            if sdl.is_controller(i)
+        }
+        if index is None:
+            index = next(
+                (i for i, name in devices.items() if "xbox" in name.lower().replace("-", "")),
+                None,
+            )
+        if index not in devices:
+            device_list = ", ".join(f"{i}={name}" for i, name in devices.items())
+            raise RuntimeError(f"No Xbox controller selected. SDL devices {device_list or '(none)'}")
+        self.device = sdl.Controller(index)
+        print(f"Using {devices[index]} (controller {index})", flush=True)
+
+    def read(self):
+        pygame = self.pygame
+        pygame.event.get()
+        if not self.device.attached():
+            raise RuntimeError("Xbox controller disconnected")
+        return Controls(
+            roll=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_RIGHTX), 0.08),
+            pitch=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_RIGHTY), 0.08),
+            yaw=axis(self.device.get_axis(pygame.CONTROLLER_AXIS_LEFTX), 0.08),
+            throttle=max(0.0, axis(self.device.get_axis(pygame.CONTROLLER_AXIS_TRIGGERRIGHT), 0.03)),
+            arm=self.device.get_button(pygame.CONTROLLER_BUTTON_A),
+            disarm=self.device.get_button(pygame.CONTROLLER_BUTTON_B),
+            calibrate=self.device.get_button(pygame.CONTROLLER_BUTTON_Y),
+        )
+
+
+class MavlinkConsole:
+    def __init__(self, port, protocol):
+        self.port = port
+        self.protocol = protocol
+        self.mav = protocol.MAVLink(port, srcSystem=SOURCE_SYSTEM, srcComponent=SOURCE_COMPONENT)
+        self.mav.robust_parsing = True
+        self.start = time.monotonic()
+
+    def messages(self):
+        messages = self.mav.parse_buffer(self.port.read(4096)) or ()
+        return (
+            msg for msg in messages
+            if msg.get_srcSystem() == TARGET_SYSTEM and msg.get_srcComponent() == TARGET_COMPONENT
+        )
+
+    def attitude(self, roll, pitch, yaw, throttle):
+        elapsed_ms = int((time.monotonic() - self.start) * 1000) & 0xFFFFFFFF
+        self.mav.set_attitude_target_send(
+            elapsed_ms, TARGET_SYSTEM, TARGET_COMPONENT, 7,
+            attitude_quaternion(roll, pitch, yaw), 0.0, 0.0, 0.0, throttle,
+        )
+
+    def arm(self, enabled):
+        self.command(self.protocol.MAV_CMD_COMPONENT_ARM_DISARM, param1=float(enabled))
+
+    def calibrate(self):
+        self.command(self.protocol.MAV_CMD_PREFLIGHT_CALIBRATION, param5=2.0)
+
+    def command(self, command, param1=0.0, param5=0.0):
+        self.mav.command_long_send(
+            TARGET_SYSTEM, TARGET_COMPONENT, command, 0, param1, 0.0, 0.0, 0.0, param5, 0.0, 0.0,
+        )
+
+    def ack_for(self, msg, command):
+        return (
+            msg.get_type() == "COMMAND_ACK"
+            and msg.command == command
+            and msg.target_system in (0, SOURCE_SYSTEM)
+            and msg.target_component in (0, SOURCE_COMPONENT)
+        )
+
+    def result_name(self, result):
+        entry = self.protocol.enums["MAV_RESULT"].get(result)
+        return entry.name if entry else str(result)
+
+
+def calibration_message(link, result):
+    if result == link.protocol.MAV_RESULT_ACCEPTED:
+        return "IMU calibration complete"
+    return f"IMU calibration failed ({link.result_name(result)})"
+
+
+def calibrate_once(link):
+    protocol = link.protocol
+    deadline = time.monotonic() + 6.0
+    print("Waiting for flight controller heartbeat", flush=True)
+    while time.monotonic() < deadline:
+        heartbeat = next((msg for msg in link.messages() if msg.get_type() == "HEARTBEAT"), None)
+        if heartbeat:
+            break
+        time.sleep(UPDATE_PERIOD)
+    else:
+        raise RuntimeError("No heartbeat from flight controller 1/1")
+
+    if heartbeat.base_mode & protocol.MAV_MODE_FLAG_SAFETY_ARMED:
+        raise RuntimeError("Disarm before calibrating")
+    print("Calibrating IMU. Keep the vehicle stationary and level", flush=True)
+    link.calibrate()
+    deadline = time.monotonic() + CALIBRATION_TIMEOUT
+    while time.monotonic() < deadline:
+        for msg in link.messages():
+            if link.ack_for(msg, protocol.MAV_CMD_PREFLIGHT_CALIBRATION) and msg.result != protocol.MAV_RESULT_IN_PROGRESS:
+                status = calibration_message(link, msg.result)
+                if msg.result != protocol.MAV_RESULT_ACCEPTED:
+                    raise RuntimeError(status)
+                print(status, flush=True)
+                return
+        time.sleep(UPDATE_PERIOD)
+    raise RuntimeError("Timed out waiting for the IMU calibration result")
+
+
+def fly(link, gamepad, max_throttle):
+    protocol = link.protocol
+    old = gamepad.read()
+    last_tick = time.monotonic()
+    last_heartbeat = -math.inf
+    remote_armed = False
+    armed = False
+    arm_deadline = None
+    arm_acknowledged = False
+    calibration_deadline = None
+    yaw = 0.0
+    print("A arms with throttle released, B disarms, Y calibrates while disarmed", flush=True)
+
+    try:
+        while True:
+            now = time.monotonic()
+            dt = min(now - last_tick, 2 * UPDATE_PERIOD)
+            last_tick = now
+            controls = gamepad.read()
+
+            for msg in link.messages():
+                if msg.get_type() == "HEARTBEAT":
+                    if last_heartbeat == -math.inf:
+                        print("Flight controller connected", flush=True)
+                    last_heartbeat = now
+                    remote_armed = bool(msg.base_mode & protocol.MAV_MODE_FLAG_SAFETY_ARMED)
+                    if armed and not remote_armed:
+                        armed = False
+                        print("Flight controller disarmed", flush=True)
+                    if arm_deadline is not None and arm_acknowledged and remote_armed and controls.throttle == 0:
+                        armed = True
+                        arm_deadline = None
+                        print("Armed", flush=True)
+                elif arm_deadline is not None and link.ack_for(msg, protocol.MAV_CMD_COMPONENT_ARM_DISARM):
+                    if msg.result == protocol.MAV_RESULT_ACCEPTED and controls.throttle == 0:
+                        arm_acknowledged = True
+                        arm_deadline = now + HEARTBEAT_TIMEOUT
+                    elif msg.result == protocol.MAV_RESULT_ACCEPTED:
+                        link.arm(False)
+                        arm_deadline = None
+                        print("Arming canceled because the trigger moved", flush=True)
+                    else:
+                        arm_deadline = None
+                        print(f"Arm rejected ({link.result_name(msg.result)})", flush=True)
+                elif calibration_deadline is not None and link.ack_for(msg, protocol.MAV_CMD_PREFLIGHT_CALIBRATION):
+                    if msg.result != protocol.MAV_RESULT_IN_PROGRESS:
+                        calibration_deadline = None
+                        if msg.result in (protocol.MAV_RESULT_ACCEPTED, protocol.MAV_RESULT_FAILED):
+                            yaw = 0.0
+                        print(calibration_message(link, msg.result), flush=True)
+
+            connected = now - last_heartbeat < HEARTBEAT_TIMEOUT
+            if controls.disarm and not old.disarm:
+                if connected or armed or arm_deadline is not None:
+                    link.arm(False)
+                    print("Disarm requested", flush=True)
+                armed, arm_deadline = False, None
+            elif (armed or arm_deadline is not None) and not connected:
+                link.arm(False)
+                armed, arm_deadline = False, None
+                print("Flight controller heartbeat timed out", flush=True)
+            elif arm_deadline is not None and (now >= arm_deadline or controls.throttle > 0):
+                link.arm(False)
+                arm_deadline = None
+                print("Arming canceled. Release the trigger and press A to retry", flush=True)
+            elif controls.calibrate and not old.calibrate and calibration_deadline is None:
+                if armed or remote_armed or arm_deadline is not None:
+                    print("Disarm before calibrating", flush=True)
+                elif connected:
+                    link.calibrate()
+                    calibration_deadline = now + CALIBRATION_TIMEOUT
+                    print("Calibrating IMU. Keep the vehicle stationary and level", flush=True)
+                else:
+                    print("Waiting for flight controller heartbeat", flush=True)
+            elif controls.arm and not old.arm and not armed and arm_deadline is None and calibration_deadline is None:
+                if not connected:
+                    print("Waiting for flight controller heartbeat", flush=True)
+                elif remote_armed:
+                    print("Flight controller is already armed. Press B to disarm", flush=True)
+                elif controls.throttle > 0:
+                    print("Release the trigger before arming", flush=True)
+                else:
+                    link.attitude(0.0, 0.0, yaw, 0.0)
+                    link.arm(True)
+                    arm_acknowledged = False
+                    arm_deadline = now + COMMAND_TIMEOUT
+
+            if calibration_deadline is not None and now >= calibration_deadline:
+                calibration_deadline = None
+                print("Timed out waiting for the IMU calibration result", flush=True)
+            if connected and calibration_deadline is None:
+                if armed:
+                    yaw = math.remainder(yaw + controls.yaw * MAX_YAW_RATE * dt, math.tau)
+                link.attitude(
+                    controls.roll * MAX_TILT, controls.pitch * MAX_TILT, yaw,
+                    controls.throttle * max_throttle if armed else 0.0,
+                )
+            old = controls
+            time.sleep(max(0.0, UPDATE_PERIOD - (time.monotonic() - now)))
+    finally:
+        if armed or arm_deadline is not None:
+            link.arm(False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", default="/dev/ttyS0", help="MAVLink UART device (default /dev/ttyS0)")
+    parser.add_argument("--controller", type=int, help="SDL device index (default first mapped Xbox controller)")
+    parser.add_argument("--max-throttle", type=float, default=1.0, help="scale full trigger travel to this value")
+    parser.add_argument("--calibrate", action="store_true", help="calibrate IMU and exit without opening a gamepad")
+    args = parser.parse_args()
+    if not 0 < args.max_throttle <= 1:
+        parser.error("--max-throttle must be in (0, 1]")
+
+    try:
+        import serial
+        from pymavlink.dialects.v20 import common
+        if not args.calibrate:
+            os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+            os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+            os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+            import pygame
+            from pygame._sdl2 import controller as sdl
+    except ImportError as error:
+        parser.exit(1, f"{error}. Install dependencies with python3 -m pip install pygame pymavlink pyserial\n")
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        if not args.calibrate:
+            pygame.display.init()
+            sdl.init()
+            gamepad = XboxController(pygame, sdl, args.controller)
+        with serial.Serial(args.port, BAUD_RATE, timeout=0, write_timeout=0.1, exclusive=True) as port:
+            link = MavlinkConsole(port, common)
+            if args.calibrate:
+                calibrate_once(link)
+            else:
+                fly(link, gamepad, args.max_throttle)
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, RuntimeError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    finally:
+        if not args.calibrate:
+            pygame.quit()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
