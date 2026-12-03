@@ -1,0 +1,498 @@
+diff --git a/schlam/cpp/CMakeLists.txt b/schlam/cpp/CMakeLists.txt
+--- a/schlam/cpp/CMakeLists.txt
++++ b/schlam/cpp/CMakeLists.txt
+@@ -152,13 +152,16 @@
+ if(SCHLAM_WITH_ROS2)
+     find_package(rclcpp REQUIRED)
+     find_package(diagnostic_msgs REQUIRED)
++    find_package(geometry_msgs REQUIRED)
+     find_package(nav_msgs REQUIRED)
+     find_package(sensor_msgs REQUIRED)
+     find_package(tf2_msgs REQUIRED)
+     target_sources(${PROJECT_NAME} PRIVATE src/plotting/Ros2Plotter.cpp src/plotting/Ros2Plotter.hpp)
++    target_compile_definitions(${PROJECT_NAME} PRIVATE SCHLAM_WITH_ROS2=1)
+     target_link_libraries(${PROJECT_NAME} PRIVATE
+         rclcpp::rclcpp
+         diagnostic_msgs::diagnostic_msgs__rosidl_typesupport_cpp
++        geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
+         nav_msgs::nav_msgs__rosidl_typesupport_cpp
+         sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
+         tf2_msgs::tf2_msgs__rosidl_typesupport_cpp
+diff --git a/schlam/cpp/src/AppFactory.cpp b/schlam/cpp/src/AppFactory.cpp
+--- a/schlam/cpp/src/AppFactory.cpp
++++ b/schlam/cpp/src/AppFactory.cpp
+@@ -26,13 +26,16 @@
+ 
+ namespace {
+ std::shared_ptr<DatasetInterface> makeDataset(const schlam::config::Dataset& settings,
+-                                              const std::shared_ptr<tft::Transformer>& transformer) {
++                                              const std::shared_ptr<tft::Transformer>& transformer,
++                                              int argc, char** argv) {
+     if (settings.type == "MAVDataset") {
+         return std::make_shared<MAVDataset>(transformer, settings.sequence);
+     }
+     if (settings.type == "FFMPEGDataset") {
+         av_log_set_level(AV_LOG_QUIET);
+-        return std::make_shared<FFMPEGDataset>(settings.calibrationFile, settings.source);
++        auto dataset = std::make_shared<FFMPEGDataset>(settings.calibrationFile, settings.source);
++        if (settings.liveImu) dataset->enableLiveImu(*settings.liveImu, *transformer, argc, argv);
++        return dataset;
+     }
+     return std::make_shared<KittiDataset>(transformer, settings.sequence);
+ }
+@@ -81,7 +84,7 @@
+     auto transformer = std::make_shared<tft::Transformer>();
+ 
+     SchlamApp app;
+-    app.dataset = makeDataset(settings.dataset, transformer);
++    app.dataset = makeDataset(settings.dataset, transformer, argc, argv);
+     auto plotter = makePlotter(settings.plotter, transformer, *app.dataset, app.renderLoop, argc, argv);
+     auto featureDetector = std::make_shared<ORBFeatureDetector>(settings.features, plotter);
+     auto optimizer = std::make_shared<Optimizer>(settings.optimizer);
+diff --git a/schlam/cpp/src/config/Config.hpp b/schlam/cpp/src/config/Config.hpp
+--- a/schlam/cpp/src/config/Config.hpp
++++ b/schlam/cpp/src/config/Config.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <filesystem>
+@@ -8,11 +9,23 @@
+ 
+ namespace schlam::config {
+ 
++struct LiveImu {
++    std::string topic = "/flight_controller/imu/data_raw";
++    std::array<double, 3> cameraToImuTranslation;
++    std::array<double, 4> cameraToImuQuaternion;
++    double gyroscopeNoiseDensity;
++    double gyroscopeRandomWalk;
++    double accelerometerNoiseDensity;
++    double accelerometerRandomWalk;
++    double cameraTimeOffsetMs = 0.0;
++};
++
+ struct Dataset {
+     std::string type = "MAVDataset";
+     std::string sequence = "V1_02_medium";
+     std::filesystem::path calibrationFile;
+     std::string source;
++    std::optional<LiveImu> liveImu;
+ };
+ 
+ struct Plotter {
+diff --git a/schlam/cpp/src/config/ConfigParser.cpp b/schlam/cpp/src/config/ConfigParser.cpp
+--- a/schlam/cpp/src/config/ConfigParser.cpp
++++ b/schlam/cpp/src/config/ConfigParser.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <yaml-cpp/yaml.h>
+ 
++#include <algorithm>
++#include <cmath>
+ #include <cstdlib>
+ #include <stdexcept>
+ #include <type_traits>
+@@ -41,6 +43,33 @@
+     else
+         value = node[key].as<T>();
+ }
++LiveImu parseLiveImu(const YAML::Node& node) {
++    LiveImu imu{};
++    read(node, "topic", imu.topic);
++    const auto extrinsics = node["cameraToImu"];
++    imu.cameraToImuTranslation = extrinsics["translation"].as<std::array<double, 3>>();
++    imu.cameraToImuQuaternion = extrinsics["quaternion"].as<std::array<double, 4>>();
++    imu.gyroscopeNoiseDensity = node["gyroscopeNoiseDensity"].as<double>();
++    imu.gyroscopeRandomWalk = node["gyroscopeRandomWalk"].as<double>();
++    imu.accelerometerNoiseDensity = node["accelerometerNoiseDensity"].as<double>();
++    imu.accelerometerRandomWalk = node["accelerometerRandomWalk"].as<double>();
++    read(node, "cameraTimeOffsetMs", imu.cameraTimeOffsetMs);
++
++    const auto& [x, y, z, w] = imu.cameraToImuQuaternion;
++    const auto quaternionNorm = std::hypot(std::hypot(x, y), std::hypot(z, w));
++    if (imu.topic.empty() ||
++        !std::ranges::all_of(imu.cameraToImuTranslation, [](double value) { return std::isfinite(value); }) ||
++        !std::isfinite(quaternionNorm) || std::abs(quaternionNorm - 1.0) > 1e-3) {
++        throw std::invalid_argument("dataset.liveImu requires a topic, finite translation and unit quaternion");
++    }
++    const std::array noise{imu.gyroscopeNoiseDensity, imu.gyroscopeRandomWalk,
++                            imu.accelerometerNoiseDensity, imu.accelerometerRandomWalk};
++    if (!std::ranges::all_of(noise, [](double value) { return std::isfinite(value) && value > 0.0; }) ||
++        !std::isfinite(imu.cameraTimeOffsetMs) || std::abs(imu.cameraTimeOffsetMs) > 5000.0) {
++        throw std::invalid_argument("dataset.liveImu requires positive noise values and a camera offset within 5000 ms");
++    }
++    return imu;
++}
+ }
+ 
+ Config ConfigParser::load(const std::filesystem::path& path) {
+@@ -65,6 +94,11 @@
+         if (!hasInputScheme(c.dataset.source)) {
+             c.dataset.source = resolveDatasetFile(path, c.dataset.source).string();
+         }
++        if (const auto liveImu = n["liveImu"]; liveImu) {
++            c.dataset.liveImu = parseLiveImu(liveImu);
++        }
++    } else if (n && n["liveImu"]) {
++        throw std::invalid_argument("dataset.liveImu requires FFMPEGDataset");
+     }
+     n.reset(section(root, "plotter"));
+     read(n, "type", c.plotter.type); read(n, "zUp", c.plotter.zUp);
+diff --git a/schlam/cpp/src/data/DatasetInterface.hpp b/schlam/cpp/src/data/DatasetInterface.hpp
+--- a/schlam/cpp/src/data/DatasetInterface.hpp
++++ b/schlam/cpp/src/data/DatasetInterface.hpp
+@@ -19,10 +19,12 @@
+     virtual double getImageAspectRatio() = 0;
+ 
+     virtual bool hasIMU() = 0;
++    virtual bool isImuLive() const { return false; }
++    virtual std::string getCameraFrame() const { return "gt/cam0"; }
+     virtual std::string getImuFrame() const { return "gt/body"; }
+     virtual bool hasGT() = 0;
+ 
+-    // Streams are chronological and return null at EOF or when unavailable.
++    // Streams are chronological. A live IMU may return null temporarily while waiting for samples.
+     virtual std::shared_ptr<ImageData> getNextImageData() = 0;
+     virtual std::shared_ptr<IMUData> getNextIMUData() = 0;
+     virtual std::shared_ptr<GTData> getNextGTData() = 0;
+diff --git a/schlam/cpp/src/data/datasets/FFMPEGDataset.cpp b/schlam/cpp/src/data/datasets/FFMPEGDataset.cpp
+--- a/schlam/cpp/src/data/datasets/FFMPEGDataset.cpp
++++ b/schlam/cpp/src/data/datasets/FFMPEGDataset.cpp
+@@ -1,5 +1,18 @@
+ #include "FFMPEGDataset.hpp"
+-
++#include "config/Config.hpp"
++#include "tft/transformer.hpp"
++
++#if SCHLAM_WITH_ROS2
++#include <rclcpp/rclcpp.hpp>
++#include <sensor_msgs/msg/imu.hpp>
++
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
++#endif
++
++#include <Eigen/Geometry>
+ #include <opencv2/calib3d.hpp>
+ #include <opencv2/imgproc.hpp>
+ #include <spdlog/spdlog.h>
+@@ -29,6 +42,7 @@
+ namespace {
+ using SteadyClock = std::chrono::steady_clock;
+ constexpr auto frameTimeout = std::chrono::seconds(5);
++constexpr auto imuFrame = "flight_controller_imu";
+ 
+ std::string ffmpegError(int status) {
+     char message[AV_ERROR_MAX_STRING_SIZE]{};
+@@ -249,7 +263,117 @@
+     stream_ = std::make_unique<Stream>(source);
+ }
+ 
++struct FFMPEGDataset::LiveImu {
++#if SCHLAM_WITH_ROS2
++    LiveImu(const schlam::config::LiveImu& settings, int argc, char** argv)
++        : calibration(settings), context(std::make_shared<rclcpp::Context>()) {
++        context->init(argc, argv);
++        node = std::make_shared<rclcpp::Node>("schlam_live_imu", rclcpp::NodeOptions().context(context));
++        subscription = node->create_subscription<sensor_msgs::msg::Imu>(
++            settings.topic, rclcpp::SensorDataQoS().keep_last(64),
++            [this](const sensor_msgs::msg::Imu& message) { receive(message); });
++        worker = std::jthread([this](std::stop_token stop) {
++            try {
++                rclcpp::ExecutorOptions options;
++                options.context = context;
++                rclcpp::executors::SingleThreadedExecutor executor(options);
++                executor.add_node(node);
++                while (!stop.stop_requested() && context->is_valid()) {
++                    executor.spin_once(std::chrono::milliseconds(20));
++                }
++            } catch (const std::exception& error) {
++                if (context->is_valid()) spdlog::error("Live IMU receiver stopped: {}", error.what());
++            }
++            {
++                std::lock_guard lock(mutex);
++                stopped = true;
++            }
++            ready.notify_all();
++        });
++    }
++
++    std::shared_ptr<IMUData> next() {
++        std::unique_lock lock(mutex);
++        ready.wait_for(lock, std::chrono::milliseconds(30), [this] { return stopped || !samples.empty(); });
++        if (samples.empty()) return nullptr;
++        auto sample = std::move(samples.front());
++        samples.pop_front();
++        return sample;
++    }
++
++private:
++    void receive(const sensor_msgs::msg::Imu& message) {
++        if (message.header.frame_id != imuFrame) return;
++        const auto& stamp = message.header.stamp;
++        if (stamp.sec <= 0 || stamp.nanosec >= 1'000'000'000) return;
++        const utils::TTimestamp timestamp(std::chrono::seconds(stamp.sec) + std::chrono::nanoseconds(stamp.nanosec));
++        const auto& acc = message.linear_acceleration;
++        const auto& gyro = message.angular_velocity;
++        const Eigen::Vector3d acceleration(acc.x, acc.y, acc.z);
++        const Eigen::Vector3d angularVelocity(gyro.x, gyro.y, gyro.z);
++        if (!acceleration.allFinite() || !angularVelocity.allFinite()) return;
++
++        {
++            std::lock_guard lock(mutex);
++            if (timestamp <= lastTimestamp) return;
++            lastTimestamp = timestamp;
++            constexpr std::size_t queueCapacity = 256;
++            if (samples.size() == queueCapacity) samples.pop_front();
++            samples.push_back(std::make_shared<IMUData>(
++                timestamp, acceleration, angularVelocity, imuFrame,
++                calibration.gyroscopeNoiseDensity, calibration.gyroscopeRandomWalk,
++                calibration.accelerometerNoiseDensity, calibration.accelerometerRandomWalk));
++        }
++        ready.notify_one();
++    }
++
++    schlam::config::LiveImu calibration;
++    rclcpp::Context::SharedPtr context;
++    rclcpp::Node::SharedPtr node;
++    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr subscription;
++    std::mutex mutex;
++    std::condition_variable ready;
++    bool stopped = false;
++    utils::TTimestamp lastTimestamp{};
++    std::deque<std::shared_ptr<IMUData>> samples;
++    std::jthread worker;
++#else
++    std::shared_ptr<IMUData> next() { return nullptr; }
++#endif
++};
++
+ FFMPEGDataset::~FFMPEGDataset() = default;
++
++std::string FFMPEGDataset::getCameraFrame() const {
++    return stream_ && stream_->sdp ? "rtp/cam0" : "ffmpeg/cam0";
++}
++
++std::string FFMPEGDataset::getImuFrame() const {
++    return imuFrame;
++}
++
++void FFMPEGDataset::enableLiveImu(const schlam::config::LiveImu& settings,
++                                 tft::Transformer& transformer, int argc, char** argv) {
++#if SCHLAM_WITH_ROS2
++    if (stream_->useMediaTimestamps) {
++        throw std::invalid_argument("dataset.liveImu needs a live video source with host-clock timestamps");
++    }
++    const auto& [x, y, z] = settings.cameraToImuTranslation;
++    const auto& [qx, qy, qz, qw] = settings.cameraToImuQuaternion;
++    transformer.registerTransform(std::make_shared<tft::RigidTransform3D>(
++        getCameraFrame(), getImuFrame(), Eigen::Quaterniond(qw, qx, qy, qz).normalized().toRotationMatrix(),
++        Eigen::Vector3d(x, y, z)));
++    cameraTimeOffset_ = std::chrono::duration_cast<utils::TTimestamp::duration>(
++        std::chrono::duration<double, std::milli>(settings.cameraTimeOffsetMs));
++    imu_ = std::make_unique<LiveImu>(settings, argc, argv);
++#else
++    throw std::invalid_argument("dataset.liveImu requires a build with SCHLAM_WITH_ROS2=ON");
++#endif
++}
++
++std::shared_ptr<IMUData> FFMPEGDataset::getNextIMUData() {
++    return imu_ ? imu_->next() : nullptr;
++}
+ 
+ double FFMPEGDataset::getImageAspectRatio() {
+     return static_cast<double>(imageSize_.width) / imageSize_.height;
+@@ -276,7 +400,7 @@
+         return nullptr;
+     }
+ 
+-    const auto timestamp = stream_->timestamp();
++    const auto timestamp = stream_->timestamp() + cameraTimeOffset_;
+     auto image = stream_->grayscale();
+     if (image.empty()) {
+         spdlog::error("Cannot convert FFmpeg frame to grayscale");
+@@ -288,6 +412,5 @@
+         cv::remap(image, undistorted, undistortMap1_, undistortMap2_, cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+         image = std::move(undistorted);
+     }
+-    return std::make_shared<ImageData>(timestamp, image, intrinsics_,
+-                                      stream_->sdp ? "rtp/cam0" : "ffmpeg/cam0");
+-}
++    return std::make_shared<ImageData>(timestamp, image, intrinsics_, getCameraFrame());
++}
+diff --git a/schlam/cpp/src/data/datasets/FFMPEGDataset.hpp b/schlam/cpp/src/data/datasets/FFMPEGDataset.hpp
+--- a/schlam/cpp/src/data/datasets/FFMPEGDataset.hpp
++++ b/schlam/cpp/src/data/datasets/FFMPEGDataset.hpp
+@@ -5,24 +5,34 @@
+ #include <filesystem>
+ #include <string>
+ 
++namespace schlam::config { struct LiveImu; }
++namespace tft { class Transformer; }
++
+ class FFMPEGDataset final : public DatasetInterface {
+ public:
+     FFMPEGDataset(const std::filesystem::path& calibrationFile, const std::string& source);
+     ~FFMPEGDataset();
+ 
+     double getImageAspectRatio() override;
+-    bool hasIMU() override { return false; }
++    bool hasIMU() override { return static_cast<bool>(imu_); }
++    bool isImuLive() const override { return static_cast<bool>(imu_); }
++    std::string getCameraFrame() const override;
++    std::string getImuFrame() const override;
++    void enableLiveImu(const schlam::config::LiveImu& settings, tft::Transformer& transformer, int argc, char** argv);
+     bool hasGT() override { return false; }
+     std::shared_ptr<ImageData> getNextImageData() override;
+-    std::shared_ptr<IMUData> getNextIMUData() override { return nullptr; }
++    std::shared_ptr<IMUData> getNextIMUData() override;
+     std::shared_ptr<GTData> getNextGTData() override { return nullptr; }
+     bool empty() override { return !stream_; }
+     Eigen::Matrix3d getCameraIntrinsics() override { return intrinsics_; }
+     float percentageRead() override { return 0.0f; }
+ 
+ private:
++    struct LiveImu;
+     struct Stream;
+     std::unique_ptr<Stream> stream_;
++    std::unique_ptr<LiveImu> imu_;
++    utils::TTimestamp::duration cameraTimeOffset_{};
+     Eigen::Matrix3d intrinsics_;
+     cv::Size imageSize_;
+     cv::Mat undistortMap1_;
+diff --git a/schlam/cpp/src/plotting/IPlotter.hpp b/schlam/cpp/src/plotting/IPlotter.hpp
+--- a/schlam/cpp/src/plotting/IPlotter.hpp
++++ b/schlam/cpp/src/plotting/IPlotter.hpp
+@@ -20,6 +20,7 @@
+     std::size_t processedFrames{0};
+     std::size_t candidateMatches{0};
+     MapCounts map;
++    bool metricTracking = false;
+ };
+ 
+ class IPlotter {
+diff --git a/schlam/cpp/src/plotting/Ros2Plotter.cpp b/schlam/cpp/src/plotting/Ros2Plotter.cpp
+--- a/schlam/cpp/src/plotting/Ros2Plotter.cpp
++++ b/schlam/cpp/src/plotting/Ros2Plotter.cpp
+@@ -229,6 +229,8 @@
+         points = node->create_publisher<PointCloud>("/points", snapshotQos);
+         keyframes = node->create_publisher<Path>("/keyframes", snapshotQos);
+         cameraPath = node->create_publisher<Path>("/camera_path", snapshotQos);
++        metricPose = node->create_publisher<geometry_msgs::msg::PoseStamped>("/schlam/metric_pose",
++            rclcpp::QoS(1).best_effort().lifespan(rclcpp::Duration(std::chrono::milliseconds(250))));
+         groundTruthPath = node->create_publisher<Path>("/gt_path", snapshotQos);
+         cameraInfo = node->create_publisher<sensor_msgs::msg::CameraInfo>("/camera/camera_info", snapshotQos);
+         transforms = node->create_publisher<tf2_msgs::msg::TFMessage>("/tf", rclcpp::QoS(100));
+@@ -295,7 +297,8 @@
+             field.key = key;
+             field.value = std::move(value);
+         };
+-        status.values.reserve(6);
++        status.values.reserve(7);
++        addValue("metric_tracking", frame.status.metricTracking ? "true" : "false");
+         addValue("tracked_points", std::to_string(frame.status.map.trackedPoints));
+         addValue("map_points", std::to_string(frame.status.map.points));
+         addValue("keyframes", std::to_string(frame.status.map.keyFrames));
+@@ -312,6 +315,12 @@
+         elapsed.data = frame.milliseconds;
+         publish(*frameTime, elapsed);
+         publishStatus(frame, stamp);
++        if (frame.status.metricTracking && cameraToImu && frame.predictedPose) {
++            const auto& camera = *frame.predictedPose;
++            const Eigen::Matrix3d rotation = camera.mRotation * cameraToImu->mRotation.transpose();
++            const Eigen::Vector3d translation = camera.mTranslation - rotation * cameraToImu->mTranslation;
++            publish(*metricPose, toRosPose(frame.timestamp, translation, rotation));
++        }
+ 
+         tf2_msgs::msg::TFMessage tf;
+         if (frame.groundTruthPose) {
+@@ -441,6 +450,7 @@
+     rclcpp::Clock warningClock{RCL_STEADY_TIME};
+     rclcpp::Publisher<PointCloud>::SharedPtr points;
+     rclcpp::Publisher<Path>::SharedPtr keyframes, cameraPath, groundTruthPath;
++    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr metricPose;
+     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr cameraInfo;
+     rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr transforms, staticTransforms;
+     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics;
+diff --git a/schlam/cpp/src/schlam/ImuIntegration.cpp b/schlam/cpp/src/schlam/ImuIntegration.cpp
+--- a/schlam/cpp/src/schlam/ImuIntegration.cpp
++++ b/schlam/cpp/src/schlam/ImuIntegration.cpp
+@@ -37,7 +37,7 @@
+ std::vector<ImuSample> ImuSynchronizer::advanceTo(DatasetInterface& dataset, utils::TTimestamp timestamp) {
+     const auto readNext = [&] {
+         after_ = dataset.getNextIMUData();
+-        eof_ = !after_;
++        eof_ = !after_ && !dataset.isImuLive();
+         if (after_ && !noise_) {
+             const ImuNoise calibration{after_->mGyroscopeNoiseDensity, after_->mAccelerometerNoiseDensity,
+                                        after_->mGyroscopeRandomWalk, after_->mAccelerometerRandomWalk};
+diff --git a/schlam/cpp/src/schlam/SchlamSystem.cpp b/schlam/cpp/src/schlam/SchlamSystem.cpp
+--- a/schlam/cpp/src/schlam/SchlamSystem.cpp
++++ b/schlam/cpp/src/schlam/SchlamSystem.cpp
+@@ -98,7 +98,7 @@
+         cameraToGroundTruthBody_ = transformer_->findTransform("gt/cam0", "gt/body");
+     }
+     if (dataset_->hasIMU()) {
+-        cameraToIMU_ = transformer_->findTransform("gt/cam0", dataset_->getImuFrame());
++        cameraToIMU_ = transformer_->findTransform(dataset_->getCameraFrame(), dataset_->getImuFrame());
+         if (cameraToIMU_) plotter_->setCameraToImu(cameraToIMU_);
+     }
+ }
+@@ -143,7 +143,10 @@
+ 
+         lastImage = data.imageData;
+         ++processedFrames;
+-        plotter_->updateStatus({state_, processedFrames, candidateMatches, map_ ? map_->getCounts() : MapCounts{}});
++        const bool metricTracking = dataset_->isImuLive() && imuInitialization_.has_value() &&
++            state_ == TrackingState::TRACKING && consecutiveTrackingMisses_ == 0 && !data.imuSamples.empty();
++        plotter_->updateStatus({state_, processedFrames, candidateMatches,
++                                map_ ? map_->getCounts() : MapCounts{}, metricTracking});
+         FrameMarkNamed("Frame");
+         const double frameMilliseconds = frameTimer.finish();
+         processingMilliseconds += frameMilliseconds;
+diff --git a/schlam/cpp/tests/test_imu.cpp b/schlam/cpp/tests/test_imu.cpp
+--- a/schlam/cpp/tests/test_imu.cpp
++++ b/schlam/cpp/tests/test_imu.cpp
+@@ -17,6 +17,8 @@
+ public:
+     std::vector<std::shared_ptr<IMUData>> samples;
+     std::size_t next{0};
++    bool live = false;
++    bool isImuLive() const override { return live; }
+     bool hasIMU() override { return true; }
+     bool hasGT() override { return false; }
+     bool empty() override { return true; }
+@@ -69,6 +71,28 @@
+     EXPECT_EQ(resumed.back().timestamp, timeAt(47));
+ }
+ 
++TEST(ImuSynchronizerTest, ResumesAfterALiveStreamTemporarilyRunsDry) {
++    ImuDataset dataset;
++    dataset.live = true;
++    ImuSynchronizer synchronizer(15.0);
++    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(0)).empty());
++
++    for (const int time : {5, 15, 25}) dataset.addSample(time);
++    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(10)).empty());
++    const auto first = synchronizer.advanceTo(dataset, timeAt(20));
++    ASSERT_EQ(first.size(), 3);
++    EXPECT_EQ(first.front().timestamp, timeAt(10));
++    EXPECT_EQ(first.back().timestamp, timeAt(20));
++
++    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(35)).empty());
++    for (const int time : {40, 50, 60}) dataset.addSample(time);
++    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(45)).empty());
++    const auto resumed = synchronizer.advanceTo(dataset, timeAt(55));
++    ASSERT_EQ(resumed.size(), 3);
++    EXPECT_EQ(resumed.front().timestamp, timeAt(45));
++    EXPECT_EQ(resumed.back().timestamp, timeAt(55));
++}
++
+ TEST(GyroPredictionTest, RemovesBiasAndAccumulatesUntilAVisualPoseIsAccepted) {
+     GyroRotationPredictor predictor;
+     const Eigen::Vector3d bias(0.01, -0.02, 0.03);

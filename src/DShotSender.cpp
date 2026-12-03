@@ -12,8 +12,11 @@ static_assert(motor_count == 4, "DShot packing uses a four-bit PARLIO bus");
 
 constexpr uint16_t min_throttle = 48;
 constexpr uint16_t max_throttle = 2047;
+constexpr uint16_t motor_stop_frame = 0;
 constexpr uint8_t frame_bit_count = 16;
 constexpr uint32_t frame_interval_us = 1000;
+constexpr TickType_t keepalive_wait_ticks = pdMS_TO_TICKS(20);
+constexpr int transmit_timeout_ms = 20;
 constexpr int64_t throttle_timeout_us = 50'000;
 constexpr uint32_t minimum_idle_us = 50;
 constexpr uint32_t samples_per_bit = 8;
@@ -29,7 +32,7 @@ using DShotFrames = std::array<uint16_t, motor_count>;
 uint16_t make_dshot_frame(double throttle)
 {
     if (!(throttle > 0.0 && throttle <= 1.0))
-        return 0;
+        return motor_stop_frame;
 
     const auto value = min_throttle + static_cast<uint16_t>(throttle * (max_throttle - min_throttle) + 0.5);
     const uint16_t payload = value << 1; // Leave the telemetry request bit clear.
@@ -99,8 +102,8 @@ void DShotSender::send_frames()
     alignas(dma_alignment) static DRAM_ATTR DShotWaveform waveform{};
 
     while (true) {
-        // Clear accumulated ticks so a delayed task sends only the latest command.
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // Send even if the periodic timer notification is delayed.
+        ulTaskNotifyTake(pdTRUE, keepalive_wait_ticks);
 
         portENTER_CRITICAL(&frames_lock_);
         DShotFrames frames = frames_;
@@ -108,12 +111,20 @@ void DShotSender::send_frames()
         portEXIT_CRITICAL(&frames_lock_);
 
         if (esp_timer_get_time() - last_update_us >= throttle_timeout_us)
-            frames.fill(0);
+            frames.fill(motor_stop_frame);
 
         encode_dshot_waveform(waveform, frames);
         ESP_ERROR_CHECK(parlio_tx_unit_transmit(tx_unit_, waveform, sizeof(waveform) * 8, &config));
         // DMA owns the waveform until transmission completes.
-        ESP_ERROR_CHECK(parlio_tx_unit_wait_all_done(tx_unit_, -1));
+        const auto result = parlio_tx_unit_wait_all_done(tx_unit_, transmit_timeout_ms);
+        if (result == ESP_ERR_TIMEOUT) {
+            // Cancel and recycle the stalled transfer before reusing its buffer.
+            ESP_ERROR_CHECK(parlio_tx_unit_disable(tx_unit_));
+            ESP_ERROR_CHECK(parlio_tx_unit_wait_all_done(tx_unit_, 0));
+            ESP_ERROR_CHECK(parlio_tx_unit_enable(tx_unit_));
+        } else {
+            ESP_ERROR_CHECK(result);
+        }
     }
 }
 
@@ -153,6 +164,7 @@ DShotSender::DShotSender()
     timer_config.arg = task;
     timer_config.dispatch_method = ESP_TIMER_TASK;
     timer_config.name = "dshot";
+    timer_config.skip_unhandled_events = true;
 
     esp_timer_handle_t timer = nullptr;
     ESP_ERROR_CHECK(esp_timer_create(&timer_config, &timer));

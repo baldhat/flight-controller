@@ -80,6 +80,10 @@ extern "C" void app_main() {
             mavlink.finishCalibration(success, esp_timer_get_time());
             continue;
         }
+        mavlink.publishImu(sample, now_us);
+        if (fresh_imu) {
+            mavlink.publishAttitude(*estimator.attitude(), rates, now_us);
+        }
 
         if (arm_count != mavlink.armCount()) {
             arm_count = mavlink.armCount();

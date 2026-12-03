@@ -1,4 +1,5 @@
 #include "MavlinkConnector.hpp"
+#include "IMUHandler.h"
 
 #include <array>
 #include <cmath>
@@ -8,6 +9,11 @@ namespace {
 constexpr std::int64_t setpoint_timeout_us = 250'000;
 constexpr std::int64_t poll_timeout_us = 50'000;
 constexpr std::int64_t heartbeat_period_us = 1'000'000;
+constexpr std::int64_t imu_period_us = 10'000;
+constexpr std::int64_t attitude_period_us = 40'000;
+constexpr std::uint16_t imu_fields = HIGHRES_IMU_UPDATED_XACC | HIGHRES_IMU_UPDATED_YACC
+    | HIGHRES_IMU_UPDATED_ZACC | HIGHRES_IMU_UPDATED_XGYRO | HIGHRES_IMU_UPDATED_YGYRO
+    | HIGHRES_IMU_UPDATED_ZGYRO;
 
 bool addressed_to_us(std::uint8_t system, std::uint8_t component) {
     return (system == 0 || system == MavlinkConnector::system_id)
@@ -97,6 +103,60 @@ void MavlinkConnector::poll(std::int64_t now_us, bool can_arm) {
             MAV_TYPE_QUADROTOR, MAV_AUTOPILOT_GENERIC, mode, 0, armed_ ? MAV_STATE_ACTIVE : MAV_STATE_STANDBY);
         send(message);
     }
+}
+
+void MavlinkConnector::publishImu(const IMUState& sample, std::int64_t now_us) {
+    if (sample.micros <= 0 || now_us < next_imu_us_) {
+        return;
+    }
+    // Keep the 100 Hz schedule through jitter and skip slots missed while blocked.
+    next_imu_us_ = now_us - (now_us - next_imu_us_) % imu_period_us + imu_period_us;
+
+    std::size_t free_bytes = 0;
+    if (uart_get_tx_buffer_free_size(port_, &free_bytes) != ESP_OK
+        || free_bytes < MAVLINK_MSG_ID_HIGHRES_IMU_LEN + MAVLINK_NUM_NON_PAYLOAD_BYTES) {
+        return;
+    }
+
+    mavlink_highres_imu_t imu{};
+    imu.time_usec = static_cast<std::uint64_t>(now_us);
+    imu.xacc = sample.acc_x_f;
+    imu.yacc = sample.acc_y_r;
+    imu.zacc = sample.acc_z_d;
+    imu.xgyro = sample.omega_x_f;
+    imu.ygyro = sample.omega_y_r;
+    imu.zgyro = sample.omega_z_d;
+    imu.fields_updated = imu_fields;
+
+    mavlink_message_t message{};
+    mavlink_msg_highres_imu_encode_status(system_id, component_id, &tx_status_, &message, &imu);
+    send(message);
+}
+
+void MavlinkConnector::publishAttitude(const Quaternion& attitude, const State& rates, std::int64_t now_us) {
+    if (now_us < next_attitude_us_) {
+        return;
+    }
+    next_attitude_us_ = now_us - (now_us - next_attitude_us_) % attitude_period_us + attitude_period_us;
+
+    std::size_t free_bytes = 0;
+    if (uart_get_tx_buffer_free_size(port_, &free_bytes) != ESP_OK
+        || free_bytes < MAVLINK_MSG_ID_ATTITUDE_QUATERNION_LEN + MAVLINK_NUM_NON_PAYLOAD_BYTES) {
+        return;
+    }
+
+    mavlink_attitude_quaternion_t sample{};
+    sample.time_boot_ms = static_cast<std::uint32_t>(now_us / 1'000);
+    sample.q1 = attitude.w;
+    sample.q2 = attitude.x;
+    sample.q3 = attitude.y;
+    sample.q4 = attitude.z;
+    sample.rollspeed = rates.omega_x;
+    sample.pitchspeed = rates.omega_y;
+    sample.yawspeed = rates.omega_z;
+    mavlink_message_t message{};
+    mavlink_msg_attitude_quaternion_encode_status(system_id, component_id, &tx_status_, &message, &sample);
+    send(message);
 }
 
 void MavlinkConnector::handleMessage(const mavlink_message_t& message, std::int64_t now_us, bool can_arm) {

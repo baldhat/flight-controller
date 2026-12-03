@@ -1,4 +1,2 @@
-# pygame-ce provides the pygame import and publishes Python 3.14 Linux ARM64 wheels.
-pygame-ce>=2.5.7
 pymavlink>=2.4.50
 pyserial>=3.5
